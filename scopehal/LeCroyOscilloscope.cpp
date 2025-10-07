@@ -254,6 +254,18 @@ void LeCroyOscilloscope::IdentifyHardware()
 		if(m_model.find("HD") != string::npos)
 			m_modelid = MODEL_WAVERUNNER_8K_HD;
 	}
+	else if(m_model.find("WP7") == 0)
+	{
+		m_modelid = MODEL_WAVEPRO_7K;
+
+		m_maxBandwidth = stoi(m_model.substr(3, 2)) * 100;
+
+		// WavePro 7000 is also 1 GHz, but lower sample rate
+		if(m_maxBandwidth == 0)
+			m_maxBandwidth = 1000;
+		else
+			m_hasFastSampleRate = true;
+	}
 	else if(m_model.find("WP") == 0)
 	{
 		if(m_model.find("HD") != string::npos)
@@ -274,6 +286,8 @@ void LeCroyOscilloscope::IdentifyHardware()
 		LogWarning("Model \"%s\" is unknown, available sample rates/memory depths may not be properly detected\n",
 			m_model.c_str());
 	}
+
+	LogDebug("Model: %u (%s), bw: %u MHz", m_modelid, m_model.c_str(), m_maxBandwidth);
 
 	//Enable HD mode by default if model name contains "HD" at any point
 	if(m_model.find("HD") != string::npos)
@@ -444,16 +458,34 @@ void LeCroyOscilloscope::DetectOptions()
 			else if(o == "-M")
 			{
 				type = "Hardware";
-				desc = "Medium (64M point) memory";
-				m_memoryDepthOption = 64;
 				action = "Enabled";
+
+				if(m_modelid == MODEL_WAVEPRO_7K)
+				{
+					desc = "Medium (8M point) memory";
+					m_memoryDepthOption = 8;
+				}
+				else
+				{
+					desc = "Medium (64M point) memory";
+					m_memoryDepthOption = 64;
+				}
 			}
 			else if(o == "-L")
 			{
 				type = "Hardware";
-				desc = "Large (128M point) memory";
-				m_memoryDepthOption = 128;
 				action = "Enabled";
+
+				if(m_modelid == MODEL_WAVEPRO_7K)
+				{
+					desc = "Medium (16M point) memory";
+					m_memoryDepthOption = 16;
+				}
+				else
+				{
+					desc = "Large (128M point) memory";
+					m_memoryDepthOption = 128;
+				}
 			}
 			else if(o == "-V")
 			{
@@ -462,8 +494,15 @@ void LeCroyOscilloscope::DetectOptions()
 				m_memoryDepthOption = 256;
 				action = "Enabled";
 			}
-
-			//Memory capacity options for DDA 5000 family
+			// Memory capacity option for WavePro 7000 family
+			else if(o == "-VL")
+			{
+				type = "Hardware";
+				desc = "Very large (32M point) memory";
+				m_memoryDepthOption = 32;
+				action = "Enabled";
+			}
+			//Memory capacity options for DDA 5000 and WavePro 7000 families
 			else if(o == "-XL")
 			{
 				type = "Hardware";
@@ -915,8 +954,10 @@ void LeCroyOscilloscope::DetectAnalogChannels()
 	{
 		//DDA5005 and similar have 4 channels despite a model number ending in 5
 		//SDA3010 have 4 channels despite a model number ending in 0
+		//WP7000 have 4 channels
 		case MODEL_DDA_5K:
 		case MODEL_SDA_3K:
+		case MODEL_WAVEPRO_7K:
 			nchans = 4;
 			break;
 
@@ -1303,6 +1344,7 @@ bool LeCroyOscilloscope::CanEnableChannel(size_t i)
 		case MODEL_WAVEMASTER_8ZI_A:
 		case MODEL_WAVEMASTER_8ZI_B:
 		case MODEL_WAVEPRO_HD:
+		case MODEL_WAVEPRO_7K:
 		case MODEL_WAVERUNNER_9K:
 			return (i == 1) || (i == 2) || (i > m_analogChannelCount);
 
@@ -1596,6 +1638,7 @@ vector<unsigned int> LeCroyOscilloscope::GetChannelBandwidthLimiters(size_t /*i*
 		//Only the default 20/200
 		case MODEL_HDO_4KA:
 		case MODEL_HDO_6KA:
+		case MODEL_WAVEPRO_7K:
 		default:
 			break;
 	}
@@ -1618,7 +1661,7 @@ unsigned int LeCroyOscilloscope::GetChannelBandwidthLimit(size_t i)
 	sscanf(reply.c_str() + index + 3, "%15[^,\n]", chbw);	//offset 3 for "Cn,"
 	string sbw(chbw);
 
-	if(sbw == "OFF")
+	if((sbw == "OFF") || (sbw == "RAW"))
 		return 0;
 	else if(sbw == "ON")		//apparently "on" means lowest possible B/W?
 		return 20;				//this isn't documented anywhere in the MAUI remote control manual
@@ -2362,6 +2405,8 @@ bool LeCroyOscilloscope::ReadWaveformBlock(string& data)
 	string tmp = m_transport->ReadReply();
 	if(tmp.empty())
 		return false;
+
+	LogDebug("Block: %s\n", tmp.c_str());
 	size_t offset = tmp.find("D");
 
 	//Copy the rest of the block
@@ -2483,6 +2528,8 @@ bool LeCroyOscilloscope::ReadWavedescs(
 	{
 		if(!enabled[i] && !(!any_enabled && i==0))
 			continue;
+
+		LogDebug("Waveform Block %u: %s\n", i, wavedescs[i].c_str());
 
 		if(wavedescs[i].size() < expected_wavedesc_size)
 		{
@@ -3186,35 +3233,42 @@ vector<uint64_t> LeCroyOscilloscope::GetSampleRatesNonInterleaved()
 			(m_modelid == MODEL_SDA_8ZI_B);
 		bool hdo9 = (m_modelid == MODEL_HDO_9K);
 		bool wr8 = (m_modelid == MODEL_WAVERUNNER_8K);
+		bool wp7 = (m_modelid == MODEL_WAVEPRO_7K);
 
-		//WaveMaster 8Zi can't go below 200 ksps in realtime mode?
-		if(!wm8)
+
+
+		// WavePro 7000 has 2.5/25/250 and not 2/20/200
+		if (!wp7)
 		{
-			ret.push_back(2 * k);
-			ret.push_back(5 * k);
-			ret.push_back(10 * k);
-			ret.push_back(20 * k);
-			ret.push_back(50 * k);
-			ret.push_back(100 * k);
-		}
-		ret.push_back(200 * k);
-		if(wm8)
-			ret.push_back(250 * k);
-		ret.push_back(500 * k);
+			//WaveMaster 8Zi can't go below 200 ksps in realtime mode?
+			if(!wm8)
+			{
+				ret.push_back(2 * k);
+				ret.push_back(5 * k);
+				ret.push_back(10 * k);
+				ret.push_back(20 * k);
+				ret.push_back(50 * k);
+				ret.push_back(100 * k);
+			}
+			ret.push_back(200 * k);
+			if(wm8)
+				ret.push_back(250 * k);
+			ret.push_back(500 * k);
 
-		ret.push_back(1 * m);
-		if(hdo9 || wm8 || wr8)
-			ret.push_back(2500 * k);
-		else
-			ret.push_back(2 * m);
-		ret.push_back(5 * m);
-		ret.push_back(10 * m);
-		if(wm8 || wm7)
-			ret.push_back(25 * m);
-		else
-			ret.push_back(20 * m);
-		ret.push_back(50 * m);
-		ret.push_back(100 * m);
+			ret.push_back(1 * m);
+			if(hdo9 || wm8 || wr8)
+				ret.push_back(2500 * k);
+			else
+				ret.push_back(2 * m);
+			ret.push_back(5 * m);
+			ret.push_back(10 * m);
+			if(wm8 || wm7)
+				ret.push_back(25 * m);
+			else
+				ret.push_back(20 * m);
+			ret.push_back(50 * m);
+			ret.push_back(100 * m);
+		}
 
 		//Some scopes can go faster
 		switch(m_modelid)
@@ -3344,6 +3398,35 @@ vector<uint64_t> LeCroyOscilloscope::GetSampleRatesNonInterleaved()
 				ret.push_back(2 * g);
 				ret.push_back(5 * g);
 				ret.push_back(10 * g);
+				if(m_hasFastSampleRate)
+					ret.push_back(20 * g);
+				break;
+
+			case MODEL_WAVEPRO_7K:
+				ret.push_back(500);
+				ret.push_back(1000);
+				ret.push_back(2500);
+				ret.push_back(5 * k);
+				ret.push_back(10 * k);
+				ret.push_back(25 * k);
+				ret.push_back(50 * k);
+				ret.push_back(100 * k);
+				ret.push_back(250 * k);
+				ret.push_back(500 * k);
+				ret.push_back(1000 * k);
+				ret.push_back(2500 * k);
+				ret.push_back(5 * m);
+				ret.push_back(10 * m);
+				ret.push_back(25 * m);
+				ret.push_back(50 * m);
+				ret.push_back(100 * m);
+				ret.push_back(250 * m);
+				ret.push_back(500 * m);
+				ret.push_back(1 * g);
+				ret.push_back(2 * g);
+				ret.push_back(5 * g);
+				ret.push_back(10 * g);
+				// Only available with 2 channels
 				if(m_hasFastSampleRate)
 					ret.push_back(20 * g);
 				break;
@@ -3583,6 +3666,7 @@ vector<uint64_t> LeCroyOscilloscope::GetSampleDepthsInterleaved()
 		case MODEL_WAVERUNNER_8K:
 		case MODEL_WAVERUNNER_9K:
 		case MODEL_WAVEPRO_HD:
+		case MODEL_WAVEPRO_7K:
 			return ret;
 
 		//memory is dedicated per channel, no interleaving possible
@@ -3619,6 +3703,7 @@ set<LeCroyOscilloscope::InterleaveConflict> LeCroyOscilloscope::GetInterleaveCon
 		//TODO: is this true of everything but the wavesurfer 3K? so far that seems to be the only exception
 		case MODEL_HDO_9K:
 		case MODEL_WAVERUNNER_8K:
+		case MODEL_WAVEPRO_7K:
 			ret.emplace(InterleaveConflict(GetOscilloscopeChannel(0), GetOscilloscopeChannel(0)));
 			ret.emplace(InterleaveConflict(GetOscilloscopeChannel(3), GetOscilloscopeChannel(3)));
 			break;
@@ -3760,6 +3845,7 @@ void LeCroyOscilloscope::EnableTriggerOutput()
 		case MODEL_SDA_8ZI:
 		case MODEL_SDA_8ZI_A:
 		case MODEL_SDA_8ZI_B:	//TODO: unsure if B has this, A definitely does not
+		case MODEL_WAVEPRO_7K:
 			break;
 
 		default:
@@ -4576,6 +4662,12 @@ void LeCroyOscilloscope::PullDropoutTrigger()
 		m_trigger = NULL;
 	}
 
+	if(m_modelid == MODEL_WAVEPRO_7K)
+	{
+		//TODO: Some/all of these VBS commands are not supported on WavePro 7000
+		return;
+	}
+
 	//Create a new trigger if necessary
 	if(m_trigger == NULL)
 		m_trigger = new DropoutTrigger(this);
@@ -4624,7 +4716,7 @@ void LeCroyOscilloscope::PullEdgeTrigger()
 
 	//Level
 	string tmp;
-	if(m_modelid == MODEL_DDA_5K)
+	if((m_modelid == MODEL_DDA_5K) || (m_modelid == MODEL_WAVEPRO_7K))
 		tmp = m_transport->SendCommandQueuedWithReply("VBS? 'return = app.Acquisition.Trigger.TrigLevel'");
 	else
 		tmp = m_transport->SendCommandQueuedWithReply("VBS? 'return = app.Acquisition.Trigger.Edge.Level'");
@@ -4633,7 +4725,7 @@ void LeCroyOscilloscope::PullEdgeTrigger()
 	//TODO: OptimizeForHF (changes hysteresis for fast signals)
 
 	//Slope
-	if(m_modelid == MODEL_DDA_5K)
+	if((m_modelid == MODEL_DDA_5K) || (m_modelid == MODEL_WAVEPRO_7K))
 	{
 		//Get trigger source
 		auto src = Trim(m_transport->SendCommandQueuedWithReply("VBS? 'return = app.Acquisition.Trigger.Source'"));
@@ -5381,7 +5473,7 @@ void LeCroyOscilloscope::PushDropoutTrigger(DropoutTrigger* trig)
 void LeCroyOscilloscope::PushEdgeTrigger(EdgeTrigger* trig, const string& tree)
 {
 	//Level
-	if(m_modelid == MODEL_DDA_5K)
+	if((m_modelid == MODEL_DDA_5K) || (m_modelid == MODEL_WAVEPRO_7K))
 		PushFloat("app.Acquisition.Trigger.TrigLevel", GetTriggerLevelWithInversion(trig));
 	else
 		PushFloat(tree + ".Level", GetTriggerLevelWithInversion(trig));
@@ -5407,7 +5499,7 @@ void LeCroyOscilloscope::PushEdgeTrigger(EdgeTrigger* trig, const string& tree)
 			return;
 	}
 
-	if(m_modelid == MODEL_DDA_5K)
+	if((m_modelid == MODEL_DDA_5K) || (m_modelid == MODEL_WAVEPRO_7K))
 	{
 		auto src = m_trigger->GetInput(0).m_channel->GetHwname();
 		m_transport->SendCommandQueued(
